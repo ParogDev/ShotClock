@@ -6,7 +6,7 @@ ShotClock = ns
 
 local L = ns.Logic
 
-ns.VERSION = "0.1.1"
+ns.VERSION = "0.1.2"
 local AUTO_SHOT = 75
 local RANGED, MAIN_HAND = 2, 0
 local MAX_LATENCY = 0.3
@@ -15,14 +15,17 @@ local MAX_MARGIN = 0.5
 local STOPGAP_WINDUP = 0.65
 
 -- Position: screen centre offsets of the bar's centre. The defaults put it under the shot row of the Hunter
--- Beast Mastery aura set. margin: seconds the stop has to be earlier than the latency alone.
-local DEFAULTS = { x = 233, y = 17, width = 166, height = 8, lead = true, text = true, margin = L.MARGIN }
+-- Beast Mastery aura set. margin: seconds the stop has to be earlier than the latency alone. alpha: of the
+-- whole bar, so it stays in the corner of the eye.
+local DEFAULTS = { x = 233, y = 17, width = 166, height = 5, alpha = 0.7, lead = true, margin = L.MARGIN }
+local OLD_HEIGHT = 8 -- the default up to 0.1.1
 
 local COLORS = {
 	run = { 0.50, 0.52, 0.55 }, -- Slate: move freely
 	stop = { 0.98, 0.72, 0.26 }, -- Amber: stop now
 	wind = { 0.86, 0.44, 0.96 }, -- Orchid: stand, the shot is winding up
-	late = { 1.00, 0.26, 0.22 }, -- Alarm: moving past the marker, the shot is being delayed
+	late = { 0.98, 0.72, 0.26 }, -- Amber still: moving past the cooldown's end; the bar's end pulses instead
+	add = { 1.00, 0.26, 0.22 }, -- Alarm: the bar's end while time is being added to the swing
 	wait = { 0.55, 0.36, 0.60 }, -- dim Orchid: standing, the shot is overdue
 }
 
@@ -58,6 +61,13 @@ function ns.initDB(saved)
 			w,
 			L.WINDUP
 		)
+	end
+	-- coming from 0.1.1 or older (no alpha saved yet): the words are gone and the default bar is thinner
+	if db.config.alpha == nil then
+		db.config.text = nil
+		if db.config.height == OLD_HEIGHT then
+			db.config.height = nil
+		end
 	end
 	for k, v in pairs(DEFAULTS) do
 		if db.config[k] == nil then
@@ -224,17 +234,6 @@ ns.on = on
 -- ---------------------------------------------------------------------------------------------------------
 -- The bar
 -- ---------------------------------------------------------------------------------------------------------
-local LABELS = { run = "MOVE", stop = "STOP", wind = "STAND", late = "STOP", wait = "..." }
-
--- The words under the bar for a view.
-function ns.label(v)
-	local word = LABELS[v.phase]
-	if v.phase == "late" or (v.phase == "wind" and v.lateBy > 0.05) then
-		return ("%s +%.1f"):format(word, v.lateBy)
-	end
-	return word
-end
-
 local function solid(parent, layer, sub, r, g, b, a)
 	local tex = parent:CreateTexture(nil, layer, nil, sub)
 	tex:SetColorTexture(r, g, b, a or 1)
@@ -258,12 +257,9 @@ function ns.createBar()
 	f.fill:SetPoint("TOPLEFT")
 	f.fill:SetPoint("BOTTOMLEFT")
 	-- thin line: where the cooldown really ends. White marker: that minus the lead, the thing to aim at.
+	-- Both stay inside the bar's height.
 	f.readyLine = solid(f, "OVERLAY", 0, 1, 1, 1, 0.55)
 	f.marker = solid(f, "OVERLAY", 1, 1, 1, 1, 0.95)
-	f.text = f:CreateFontString(nil, "OVERLAY")
-	f.text:SetFontObject(GameFontHighlight)
-	f.text:SetFontHeight(10)
-	f.text:SetPoint("TOP", f, "BOTTOM", 0, -3)
 	ns.bar = f
 	ns.place()
 	f:Hide()
@@ -275,31 +271,37 @@ function ns.place()
 	f:ClearAllPoints()
 	f:SetPoint("CENTER", UIParent, "CENTER", c.x, c.y)
 	f:SetSize(c.width, c.height)
+	f:SetAlpha(c.alpha)
 end
 
-function ns.draw(v)
+-- t: the clock, for the pulse of the bar's end while time is being added.
+function ns.draw(v, t)
 	local f, c = ns.bar, ns.db.config
 	local w = c.width
 	local col = COLORS[v.phase]
 	f.fill:SetColorTexture(col[1], col[2], col[3], 1)
 	f.fill:SetWidth(math.max(0.001, w * v.fill))
 	f.zone:SetWidth(math.max(0.001, w * (1 - v.marker)))
+	-- moving with the cooldown over: the end of the bar beats red, once per retry, for as long as time is
+	-- being added. It stops with the stop; nothing shows how much was added.
+	if v.adding then
+		f.zone:SetColorTexture(COLORS.add[1], COLORS.add[2], COLORS.add[3], 0.3 + 0.6 * L.pulse(t, v.retry))
+	else
+		f.zone:SetColorTexture(COLORS.wind[1], COLORS.wind[2], COLORS.wind[3], 0.28)
+	end
 	local hasLead = v.leadMark < v.marker - 0.005
 	f.marker:ClearAllPoints()
 	f.marker:SetPoint("CENTER", f, "LEFT", w * v.leadMark, 0)
-	f.marker:SetSize(2, c.height + 6)
+	f.marker:SetSize(2, c.height)
 	f.readyLine:ClearAllPoints()
 	f.readyLine:SetPoint("CENTER", f, "LEFT", w * v.marker, 0)
-	f.readyLine:SetSize(1, c.height + 4)
+	f.readyLine:SetSize(1, c.height)
 	f.readyLine:SetShown(hasLead)
 	f.stopZone:ClearAllPoints()
 	f.stopZone:SetPoint("TOPLEFT", f, "TOPLEFT", w * v.leadMark, 0)
 	f.stopZone:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", w * v.leadMark, 0)
 	f.stopZone:SetWidth(math.max(0.001, w * (v.marker - v.leadMark)))
 	f.stopZone:SetShown(hasLead)
-	f.text:SetShown(c.text)
-	f.text:SetText(ns.label(v))
-	f.text:SetTextColor(col[1], col[2], col[3])
 end
 
 -- Every frame: read movement, ask the model, draw. Driven from the event frame, which is always shown: the
@@ -311,7 +313,7 @@ function ns.tick()
 	local v = L.view(s, t)
 	ns.lastView = v
 	if v.active then
-		ns.draw(v)
+		ns.draw(v, t)
 		ns.bar:Show()
 	else
 		ns.bar:Hide()
@@ -415,10 +417,13 @@ SlashCmdList.SHOTCLOCK = function(msg)
 	elseif cmd == "size" and tonumber(a) and tonumber(b) then
 		c.width, c.height = math.max(40, tonumber(a)), math.max(2, tonumber(b))
 		ns.place()
-	elseif cmd == "lead" or cmd == "text" then
-		c[cmd] = not c[cmd]
-		local what = cmd == "lead" and "stop lead (latency + margin)" or "words under the bar"
-		print(("ShotClock: %s %s"):format(what, c[cmd] and "on" or "off"))
+	elseif cmd == "alpha" and tonumber(a) then
+		c.alpha = math.min(1, math.max(0.2, tonumber(a)))
+		ns.place()
+		print(("ShotClock: bar opacity %.2f"):format(c.alpha))
+	elseif cmd == "lead" then
+		c.lead = not c.lead
+		print(("ShotClock: stop lead (latency + margin) %s"):format(c.lead and "on" or "off"))
 	elseif cmd == "reset" then
 		ns.db.samples = {}
 		print("ShotClock: samples cleared.")
@@ -427,7 +432,7 @@ SlashCmdList.SHOTCLOCK = function(msg)
 			print(line)
 		end
 		if cmd ~= "" and cmd ~= "stats" then
-			print("  /shotclock margin <s> | windup <s> | pos <x> <y> | size <w> <h> | lead | text | reset")
+			print("  /shotclock margin <s> | windup <s> | pos <x> <y> | size <w> <h> | alpha <0.2 to 1> | lead | reset")
 		end
 	end
 end

@@ -221,7 +221,10 @@ end
 --            winding up or waits for the retry), late (moving past the marker: the end is sliding), wait
 --            (standing, the shot is overdue: out of range, not facing, or the model is wrong)
 --   endsIn   seconds until the shot leaves if you stop now or keep standing
---   lateBy   how far the end has slid past the on-time shot
+--   lateBy   how far the end has slid past the on-time shot (the model's answer; the bar does not draw it)
+--   adding   true while time is being added to the swing: moving with the cooldown over. It ends with the
+--            stop: nothing on the bar remembers that the shot was pushed back
+--   retry    the retry step, the beat of the pulse that shows adding
 function L.view(s, t, lead)
 	lead = lead or s.lead or 0
 	local speed = s.speed or L.DEFAULT_SPEED
@@ -243,10 +246,18 @@ function L.view(s, t, lead)
 	local finish = overdue and t or rawEnd
 	v.fill = marker + (1 - marker) * clamp01((t - (finish - windup)) / windup)
 	v.phase = s.held and "late" or (overdue and "wait" or "wind")
+	v.adding = s.held
+	v.retry = s.retry
 	v.stopIn = 0
 	v.endsIn = finish - t
 	v.lateBy = (s.shotAt and not s.first) and math.max(0, finish - (s.shotAt + s.speed)) or 0
 	return v
+end
+
+-- 0..1, one beat per period (the retry step: each beat is one more refused try), 1 at the start of a beat.
+function L.pulse(t, period)
+	period = (period and period > 0) and period or L.RETRY
+	return 1 - (t % period) / period
 end
 
 local function median(list)

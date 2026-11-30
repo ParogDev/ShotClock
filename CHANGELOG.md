@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+- A quieter bar: 5 px high instead of 8, 70% opaque (`/shotclock alpha <0.2 to 1>`), and the markers no
+  longer reach outside it. A bar still at the old default height is thinned once; a height you chose is kept.
+- No words under the bar. `/shotclock text` is gone.
+- While you move with the weapon ready, the end of the bar beats red, once per half second added. It ends
+  when you stop. The bar no longer shows how late the shot is (`STOP +0.4`, `STAND +0.5`).
+
 ## 0.1.1
 
 - The white marker is now the moment to stop: the cooldown's end minus your latency and a margin (0.10 s,
