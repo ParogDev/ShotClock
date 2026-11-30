@@ -6,15 +6,21 @@
 -- stop, the wind-up starts at the next retry and the shot leaves one wind-up later. The cooldown is never
 -- reset by moving.
 --
--- What is the client's and what is Classic's assumption is listed in the scaffolding's hunter-auto-shot page;
--- every shot is recorded as a sample (L.sample) so play settles the assumed parts.
+-- The server must see the player standing when the cooldown ends, so the stop has to be earlier than that
+-- by the lead (s.lead: latency plus a margin, set by the caller). A stop inside the lead is refused like a
+-- late one: the shot then leaves one retry and one wind-up after the refusal (measured on Forever 1.60.1:
+-- 1.00 s, 0.95 to 1.05).
+--
+-- What was measured and what is still Classic's assumption is listed in the scaffolding's hunter-auto-shot
+-- page; every shot is recorded as a sample (L.sample) so play settles the assumed parts.
 local _, ns = ...
 
 local L = {}
 ns.Logic = L
 
-L.WINDUP = 0.5 -- assumed: the stand-still time before a shot
-L.RETRY = 0.5 -- assumed: the server's retry interval while the shot is refused
+L.WINDUP = 0.5 -- measured: the stand-still time before a shot
+L.RETRY = 0.5 -- measured: a refused shot is tried again this much later
+L.MARGIN = 0.1 -- working guess: how much earlier than the latency the stop has to be
 L.DEFAULT_SPEED = 2.5 -- only to draw the first wind-up before any shot told us the speed
 L.MAX_SAMPLES = 80
 L.KINDS = { "still", "intime", "delayed", "first", "moving" }
@@ -24,6 +30,7 @@ function L.new(cfg)
 	return {
 		windup = cfg.windup or L.WINDUP,
 		retry = L.RETRY,
+		lead = cfg.lead or 0,
 		held = false,
 		auto = false,
 		counters = { shots = 0, fails = 0, failsIgnored = 0, melee = 0, speedChanges = 0 },
@@ -39,8 +46,12 @@ local function ready(s)
 end
 L.ready = ready
 
--- Where a wind-up starts for a player who stands from t on.
+-- Where a wind-up starts for a player who stands from t on. The first shot after Auto Shot goes on is one
+-- lead later: the server learns of the switch (and of the stop) that much after the client.
 local function windStartFrom(s, t)
+	if s.first then
+		t = t + s.lead
+	end
 	local r = ready(s) or t
 	if t <= r then
 		return r
@@ -88,14 +99,18 @@ function L.onAuto(s, t, on)
 	if on and not s.auto then
 		s.autoAt = t
 		s.first = true
+		-- a refusal from before the switch says nothing about this shot
+		s.failAt, s.nextAttempt, s.failsThisSwing = nil, nil, nil
 		if not s.held then
-			s.windStart = math.max(ready(s) or t, t)
+			s.windStart = windStartFrom(s, t)
 		end
 	end
 	s.auto = on
 end
 
--- The client refused a shot (UNIT_SPELLCAST_FAILED_QUIET for Auto Shot): one point of the retry grid.
+-- The client refused a shot (UNIT_SPELLCAST_FAILED_QUIET for Auto Shot): one point of the retry grid. For
+-- a player who already stands, the refused shot is tried again one retry later and leaves one wind-up
+-- after that, so the end moves here and not at the next stop.
 function L.onFail(s, t)
 	local r = ready(s)
 	if (r and t < r - 0.05) or (s.failAt and t - s.failAt < 0.05) then
@@ -106,6 +121,10 @@ function L.onFail(s, t)
 	s.failAt = t
 	s.nextAttempt = t + s.retry
 	s.failsThisSwing = (s.failsThisSwing or 0) + 1
+	if not s.held then
+		s.windStart = t + s.retry
+		s.lateStop = true
+	end
 end
 
 function L.onMelee(s)
@@ -118,11 +137,14 @@ local function round(v)
 end
 
 -- What one shot tells about the model. Times in seconds, 1 ms steps.
---   kind      still: never moved since the last shot. intime: moved, stood before the cooldown ended.
---             delayed: still moving when the cooldown ended. first: first shot after Auto Shot went on.
---             moving: the shot left while moving (the model says that cannot happen).
+--   kind      still: never moved since the last shot. intime: moved, stood before the cooldown ended and
+--             was not refused. delayed: still moving when the cooldown ended, or refused while standing.
+--             first: first shot after Auto Shot went on. moving: the shot left while moving (the model
+--             says that cannot happen).
 --   late      interval minus the speed the last shot announced (0 = on time)
 --   stand     last stop to this shot (delayed: retry wait + wind-up. intime: an upper bound of the wind-up)
+--   stopLead  cooldown end minus the last stop: how early the stop was (negative: after the cooldown end)
+--   lead      the lead the bar drew for this swing (latency + margin)
 --   fail      last refused shot to this shot
 --   pred      this shot minus where the model put it (positive: the bar ended too early)
 function L.sample(s, t, speed)
@@ -149,6 +171,8 @@ function L.sample(s, t, speed)
 		interval = s.shotAt and round(t - s.shotAt) or nil,
 		late = (s.shotAt and not first) and round(t - s.shotAt - s.speed) or nil,
 		stand = (since and (first or s.moved)) and round(t - since) or nil,
+		stopLead = (not first and s.moved and not s.held and s.stopAt) and round(ready(s) - s.stopAt) or nil,
+		lead = round(s.lead),
 		fail = s.failAt and round(t - s.failAt) or nil,
 		fails = s.failsThisSwing,
 		pred = round(t - L.rawEnd(s, t)),
@@ -189,17 +213,17 @@ local function clamp01(v)
 	return v < 0 and 0 or (v > 1 and 1 or v)
 end
 
--- What to draw at t. lead: seconds the stop must be early (latency).
+-- What to draw at t. lead: seconds the stop must be early (latency + margin); s.lead when not given.
 --   fill     0..1, left to right; the right end is the moment the shot leaves
---   marker   where the wind-up starts: the last moment to be standing
---   leadMark the marker moved earlier by the latency
---   phase    run (cooldown, move freely), stop (inside the latency lead: stop now), wind (standing, shot is
+--   marker   where the cooldown ends and the wind-up starts
+--   leadMark the marker moved earlier by the lead: the moment to stop, the thing to aim at
+--   phase    run (cooldown, move freely), stop (past the lead mark: stop now), wind (standing, shot is
 --            winding up or waits for the retry), late (moving past the marker: the end is sliding), wait
 --            (standing, the shot is overdue: out of range, not facing, or the model is wrong)
 --   endsIn   seconds until the shot leaves if you stop now or keep standing
 --   lateBy   how far the end has slid past the on-time shot
 function L.view(s, t, lead)
-	lead = lead or 0
+	lead = lead or s.lead or 0
 	local speed = s.speed or L.DEFAULT_SPEED
 	local windup = math.min(s.windup, speed * 0.9)
 	local marker = (speed - windup) / speed
@@ -259,6 +283,32 @@ function L.summarize(samples)
 			row[key .. "Min"] = list[1]
 		end
 		out[kind] = row
+	end
+	out.stopLead = L.stopLeads(samples)
+	return out
+end
+
+-- How early a stop has to be, from the shots where the player moved and then stood. refusedMax: the
+-- earliest stop that was still refused (the lead must be larger). onTimeMin: the latest stop that still
+-- gave a shot on time (that lead is enough). A shot refused for another reason (range, facing) after an
+-- early stop raises refusedMax wrongly, so read it against refused and the samples.
+function L.stopLeads(samples)
+	local out = { refused = 0, onTime = 0 }
+	for _, sm in ipairs(samples) do
+		if sm.stopLead and sm.kind ~= "first" and sm.kind ~= "moving" then
+			local late = sm.late or 0
+			if (sm.fails or 0) > 0 or late >= 0.25 then
+				out.refused = out.refused + 1
+				if not out.refusedMax or sm.stopLead > out.refusedMax then
+					out.refusedMax, out.refusedLat = sm.stopLead, sm.lat
+				end
+			elseif sm.kind == "intime" then
+				out.onTime = out.onTime + 1
+				if not out.onTimeMin or sm.stopLead < out.onTimeMin then
+					out.onTimeMin, out.onTimeLat = sm.stopLead, sm.lat
+				end
+			end
+		end
 	end
 	return out
 end

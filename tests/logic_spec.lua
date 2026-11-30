@@ -85,6 +85,71 @@ describe("Logic", function()
 		assert.equal(2, s.counters.failsIgnored)
 	end)
 
+	it("a refusal while standing moves the end to refusal + retry + wind-up", function()
+		L.setHeld(s, 10.1, true)
+		L.setHeld(s, 11.95, false) -- 0.05 s before the cooldown ends: too late for the server
+		assert.near(12.5, L.rawEnd(s, 11.96), 1e-9)
+		L.onFail(s, 12.02)
+		assert.near(13.02, L.rawEnd(s, 12.03), 1e-9)
+		local v = L.view(s, 12.3, 0)
+		assert.equal("wind", v.phase)
+		assert.near(v.marker, v.fill, 1e-9) -- waiting for the retry
+		assert.near(0.72, v.endsIn, 1e-9)
+		assert.near(0.52, v.lateBy, 1e-9)
+		local sample = L.onShot(s, 13.02, 2.5)
+		assert.equal("delayed", sample.kind)
+		assert.near(0.05, sample.stopLead, 1e-9)
+		assert.near(1.0, sample.fail, 1e-9)
+		assert.near(0, sample.pred, 1e-9)
+		assert.equal(1, sample.fails)
+	end)
+
+	it("a second refusal while standing moves the end again; one while moving only sets the grid", function()
+		L.onFail(s, 12.0)
+		L.onFail(s, 12.5)
+		assert.near(13.5, L.rawEnd(s, 12.6), 1e-9)
+		L.onShot(s, 13.5, 2.5) -- cooldown ends at 15.5
+		L.setHeld(s, 14, true)
+		L.onFail(s, 15.5)
+		assert.is_nil(s.windStart)
+		assert.is_nil(s.lateStop)
+		assert.near(16.5, L.rawEnd(s, 15.7), 1e-9)
+	end)
+
+	it("records how early the stop was: positive before the cooldown end, negative after, none standing", function()
+		assert.is_nil(L.sample(s, 12.5, 2.5).stopLead)
+		L.setHeld(s, 10.1, true)
+		L.setHeld(s, 11.4, false)
+		s.lead = 0.18
+		local a = L.onShot(s, 12.5, 2.5) -- cooldown ends at 14.5
+		assert.equal("intime", a.kind)
+		assert.near(0.6, a.stopLead, 1e-9)
+		assert.near(0.18, a.lead, 1e-9)
+		L.setHeld(s, 13, true)
+		L.setHeld(s, 14.7, false)
+		assert.near(-0.2, L.onShot(s, 15.2, 2.5).stopLead, 1e-9)
+	end)
+
+	it("summarizes the earliest refused stop and the latest stop that was on time", function()
+		local sl = L.summarize({
+			{ kind = "delayed", stopLead = 0.09, fails = 1, late = 0.5, lat = 0.08 },
+			{ kind = "delayed", stopLead = 0.03, fails = 1, late = 0.5 },
+			{ kind = "delayed", stopLead = -0.3, late = 0.8 },
+			{ kind = "intime", stopLead = 0.66, late = 0.01, lat = 0.07 },
+			{ kind = "intime", stopLead = 0.21, late = 0.0, lat = 0.09 },
+			{ kind = "intime", stopLead = 0.12, late = 0.48 }, -- late with no refusal seen: counts as refused
+			{ kind = "still", late = 0.02 },
+		}).stopLead
+		assert.equal(4, sl.refused)
+		assert.near(0.12, sl.refusedMax, 1e-9)
+		assert.equal(2, sl.onTime)
+		assert.near(0.21, sl.onTimeMin, 1e-9)
+		assert.near(0.09, sl.onTimeLat, 1e-9)
+		local empty = L.summarize({}).stopLead
+		assert.equal(0, empty.refused)
+		assert.is_nil(empty.refusedMax)
+	end)
+
 	it("moving inside the wind-up cancels it", function()
 		L.setHeld(s, 12.3, true)
 		assert.equal("late", L.view(s, 12.35, 0).phase)
@@ -104,6 +169,48 @@ describe("Logic", function()
 		local v = L.view(s, 11.95, 0.1)
 		assert.equal("stop", v.phase)
 		assert.near(0.8 - 0.1 / 2.5, v.leadMark, 1e-9)
+	end)
+
+	it("the view takes the lead from the state when none is given", function()
+		s.lead = 0.18
+		local v = L.view(s, 11.83)
+		assert.equal("stop", v.phase)
+		assert.near(0.8 - 0.18 / 2.5, v.leadMark, 1e-9)
+		assert.equal("run", L.view(s, 11.81).phase)
+		assert.near(12.5, L.rawEnd(s, 11.83), 1e-9) -- the lead moves the marker, never the on-time end
+	end)
+
+	it("the first shot leaves one wind-up and one lead after the later of Auto Shot on and the stop", function()
+		local f = L.new({ lead = 0.18 })
+		L.onAuto(f, 5, true)
+		assert.near(5.68, L.rawEnd(f, 5.1), 1e-9)
+		assert.near(0, L.onShot(f, 5.68, 2.5).pred, 1e-9)
+		local g = L.new({ lead = 0.18 })
+		L.setHeld(g, 4, true)
+		L.onAuto(g, 5, true)
+		assert.near(5.3 + 0.68, L.rawEnd(g, 5.3), 1e-9) -- still moving: counted from now
+		L.setHeld(g, 5.4, false)
+		assert.near(6.08, L.rawEnd(g, 5.9), 1e-9)
+		-- Auto Shot switched on again inside a cooldown: the cooldown decides when it is the later one
+		L.onShot(g, 6.08, 2.5) -- cooldown ends at 8.08
+		L.onAuto(g, 6.5, false)
+		L.onAuto(g, 7, true)
+		assert.near(8.58, L.rawEnd(g, 7.1), 1e-9)
+	end)
+
+	it("Auto Shot going on forgets an older refusal", function()
+		L.setHeld(s, 10.1, true)
+		L.onFail(s, 12.0)
+		L.onAuto(s, 12.1, false)
+		L.setHeld(s, 12.2, false)
+		L.onAuto(s, 300, true)
+		assert.is_nil(s.failAt)
+		assert.is_nil(s.nextAttempt)
+		local sample = L.onShot(s, 300.5, 2.5)
+		assert.equal("first", sample.kind)
+		assert.is_nil(sample.fail)
+		assert.is_nil(sample.fails)
+		assert.is_nil(sample.stopLead)
 	end)
 
 	it("the first shot winds up from the later of Auto Shot on and the stop", function()
@@ -182,6 +289,10 @@ describe("Core", function()
 		assert.is_true(ns.bar:IsShown())
 		assert.equal("first", ns.db.samples[1].kind)
 		assert.near(0.06, ns.db.samples[1].lat, 1e-9)
+		-- latency 0.06 + margin 0.10: the first shot was expected at +0.66 s and came at +0.5 s
+		assert.near(0.16, ns.db.samples[1].lead, 1e-9)
+		assert.near(-0.16, ns.db.samples[1].pred, 1e-9)
+		assert.near(0.8 - 0.16 / 2.5, ns.lastView.leadMark, 1e-9)
 		mock.advance(1)
 		assert.equal("MOVE", ns.bar.text:GetText())
 		mock.moving = true
@@ -253,7 +364,65 @@ describe("Core", function()
 		assert.equal(10, ns.db.config.x)
 		assert.equal(-40, ns.db.config.y)
 		SlashCmdList.SHOTCLOCK("")
-		assert.matches("ShotClock 0.1.0: 0 shots recorded", mock.chat[#mock.chat - 4])
+		assert.matches("ShotClock 0.1.1: 0 shots recorded", mock.chat[#mock.chat - 5])
+		assert.matches("stop lead: 0.16 s %(latency %+ margin 0.10%)", mock.chat[#mock.chat])
+	end)
+
+	it("/shotclock margin sets the lead margin, refuses nonsense and resets", function()
+		ns = mock.loadAddon(".")
+		assert.near(0.16, ns.lead(), 1e-9)
+		SlashCmdList.SHOTCLOCK("margin 0.2")
+		assert.equal(0.2, ns.db.config.margin)
+		assert.near(0.26, ns.lead(), 1e-9)
+		SlashCmdList.SHOTCLOCK("margin 3")
+		assert.equal(0.2, ns.db.config.margin)
+		assert.matches("margin <0 to 0.5>", mock.chat[#mock.chat])
+		SlashCmdList.SHOTCLOCK("margin reset")
+		assert.equal(0.1, ns.db.config.margin)
+		SlashCmdList.SHOTCLOCK("lead")
+		assert.equal(0, ns.lead())
+	end)
+
+	it("draws the white marker at the stop moment and the thin line at the cooldown's end", function()
+		ns = mock.loadAddon(".")
+		mock.fire("START_AUTOREPEAT_SPELL")
+		mock.advance(0.5)
+		mock.fire("PLAYER_SWING", 2.5, 2)
+		mock.advance(1)
+		local v = ns.lastView
+		assert.is_true(v.leadMark < v.marker)
+		assert.is_true(ns.bar.readyLine:IsShown())
+		assert.is_true(ns.bar.stopZone:IsShown())
+		SlashCmdList.SHOTCLOCK("lead")
+		mock.advance(0.1)
+		assert.is_false(ns.bar.readyLine:IsShown())
+		assert.is_false(ns.bar.stopZone:IsShown())
+	end)
+
+	it("a refusal while standing shows in the words under the bar", function()
+		ns = mock.loadAddon(".")
+		mock.fire("START_AUTOREPEAT_SPELL")
+		mock.advance(0.5)
+		mock.fire("PLAYER_SWING", 2.5, 2)
+		mock.moving = true
+		mock.advance(1.95)
+		mock.moving = false
+		mock.advance(0.1) -- stood at +2.05 s at the latest: past the cooldown end at +2.0 s
+		mock.fire("UNIT_SPELLCAST_FAILED_QUIET", "player", "guid", 75)
+		mock.advance(0.1)
+		-- refused at +2.05 s: retry at +2.55 s, shot at +3.05 s
+		assert.matches("^STAND %+0%.[56]", ns.bar.text:GetText())
+	end)
+
+	it("sets the 0.65 s stopgap wind-up of 0.1.0 back once, and keeps one chosen later", function()
+		ns = mock.loadAddon(".", { config = { windup = 0.65 } })
+		assert.equal(0.5, ns.state.windup)
+		assert.is_nil(ns.db.config.windup)
+		assert.matches("stopgap", ns.upgradeNote)
+		assert.matches("stopgap", ns.db.selftest.upgradeNote)
+		ns = mock.loadAddon(".", { config = { windup = 0.65, margin = 0.1 } })
+		assert.equal(0.65, ns.state.windup)
+		assert.is_nil(ns.upgradeNote)
 	end)
 
 	it("keeps a saved wind-up and samples across a reload", function()

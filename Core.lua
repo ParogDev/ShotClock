@@ -6,14 +6,17 @@ ShotClock = ns
 
 local L = ns.Logic
 
-ns.VERSION = "0.1.0"
+ns.VERSION = "0.1.1"
 local AUTO_SHOT = 75
 local RANGED, MAIN_HAND = 2, 0
-local MAX_LEAD = 0.3
+local MAX_LATENCY = 0.3
+local MAX_MARGIN = 0.5
+-- 0.1.0's bar ended too early after a refused shot; a wind-up of 0.65 was the stopgap for it
+local STOPGAP_WINDUP = 0.65
 
 -- Position: screen centre offsets of the bar's centre. The defaults put it under the shot row of the Hunter
--- Beast Mastery aura set.
-local DEFAULTS = { x = 233, y = 17, width = 166, height = 8, lead = true, text = true }
+-- Beast Mastery aura set. margin: seconds the stop has to be earlier than the latency alone.
+local DEFAULTS = { x = 233, y = 17, width = 166, height = 8, lead = true, text = true, margin = L.MARGIN }
 
 local COLORS = {
 	run = { 0.50, 0.52, 0.55 }, -- Slate: move freely
@@ -46,6 +49,16 @@ end
 function ns.initDB(saved)
 	local db = type(saved) == "table" and saved or {}
 	db.config = type(db.config) == "table" and db.config or {}
+	-- coming from 0.1.0 (no margin saved yet) with the stopgap wind-up: the lead margin replaces it
+	ns.upgradeNote = nil
+	local w = db.config.windup
+	if db.config.margin == nil and type(w) == "number" and math.abs(w - STOPGAP_WINDUP) < 0.001 then
+		db.config.windup = nil
+		ns.upgradeNote = ("wind-up was %.2f s (the 0.1.0 stopgap): set back to %.1f s, the lead margin replaces it"):format(
+			w,
+			L.WINDUP
+		)
+	end
 	for k, v in pairs(DEFAULTS) do
 		if db.config[k] == nil then
 			db.config[k] = v
@@ -72,7 +85,14 @@ function selftest.snapshot(phase)
 		savedAt = date("%Y-%m-%d %H:%M:%S"),
 		-- the broken link, when the bar cannot run: not a hunter, or nothing wrong
 		status = ns.status,
-		model = { windup = s.windup, retry = s.retry, windupSetByUser = ns.db.config.windup ~= nil },
+		model = {
+			windup = s.windup,
+			retry = s.retry,
+			windupSetByUser = ns.db.config.windup ~= nil,
+			margin = ns.db.config.margin,
+			lead = ns.lead(),
+		},
+		upgradeNote = ns.upgradeNote,
 		speed = s.speed,
 		latency = ns.latency,
 		counters = s.counters,
@@ -110,18 +130,24 @@ function ns.held()
 	return (not isSecret(speed)) and type(speed) == "number" and speed > 0
 end
 
--- World latency in seconds: how much earlier than the marker the stop has to be.
+-- World latency in seconds, the measured part of the lead.
 function ns.readLatency()
 	local _, _, _, world = GetNetStats()
 	if isSecret(world) or type(world) ~= "number" then
 		ns.latency = nil
 		return
 	end
-	ns.latency = math.min(MAX_LEAD, world / 1000)
+	ns.latency = math.min(MAX_LATENCY, world / 1000)
 end
 
-local function lead()
-	return ns.db.config.lead and ns.latency or 0
+-- How much earlier than the cooldown's end the stop has to be: latency plus the margin. Stops only a
+-- latency early were refused in play (0.01 to 0.09 s before the cooldown end at 80 ms).
+function ns.lead()
+	local c = ns.db.config
+	if not c.lead then
+		return 0
+	end
+	return (ns.latency or 0) + (c.margin or 0)
 end
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -139,14 +165,17 @@ function on.PLAYER_SWING(duration, swingType)
 	elseif swingType == RANGED and type(duration) == "number" and duration > 0 and duration < 20 then
 		local t = GetTime()
 		L.setHeld(ns.state, t, ns.held())
-		ns.readLatency()
 		local sample = L.onShot(ns.state, t, duration)
 		sample.lat = ns.latency
 		L.push(ns.db.samples, sample)
+		-- after the sample, so it keeps the lead and the latency the bar drew for that swing
+		ns.readLatency()
+		ns.state.lead = ns.lead()
 	end
 end
 
 function on.START_AUTOREPEAT_SPELL()
+	ns.state.lead = ns.lead()
 	L.setHeld(ns.state, GetTime(), ns.held())
 	L.onAuto(ns.state, GetTime(), true)
 end
@@ -183,11 +212,12 @@ function on.UNIT_ATTACK_SPEED(unit)
 end
 
 function on.PLAYER_ENTERING_WORLD()
+	ns.readLatency()
+	ns.state.lead = ns.lead()
 	local isOn = C_Spell.IsAutoRepeatSpell(AUTO_SHOT)
 	if not isSecret(isOn) then
 		L.onAuto(ns.state, GetTime(), isOn == true)
 	end
-	ns.readLatency()
 end
 ns.on = on
 
@@ -218,14 +248,17 @@ function ns.createBar()
 	border:SetPoint("TOPLEFT", -1, 1)
 	border:SetPoint("BOTTOMRIGHT", 1, -1)
 	solid(f, "BACKGROUND", 1, 0, 0, 0, 0.62):SetAllPoints()
-	-- the wind-up zone: from the marker to the right end
+	-- the wind-up zone: from the cooldown's end to the right end
 	f.zone = solid(f, "BORDER", 0, COLORS.wind[1], COLORS.wind[2], COLORS.wind[3], 0.28)
 	f.zone:SetPoint("TOPRIGHT")
 	f.zone:SetPoint("BOTTOMRIGHT")
+	-- the stop zone: from the white marker (the moment to stop) to the cooldown's end
+	f.stopZone = solid(f, "BORDER", 1, COLORS.stop[1], COLORS.stop[2], COLORS.stop[3], 0.34)
 	f.fill = solid(f, "ARTWORK", 0, 1, 1, 1)
 	f.fill:SetPoint("TOPLEFT")
 	f.fill:SetPoint("BOTTOMLEFT")
-	f.leadMark = solid(f, "OVERLAY", 0, COLORS.stop[1], COLORS.stop[2], COLORS.stop[3], 0.9)
+	-- thin line: where the cooldown really ends. White marker: that minus the lead, the thing to aim at.
+	f.readyLine = solid(f, "OVERLAY", 0, 1, 1, 1, 0.55)
 	f.marker = solid(f, "OVERLAY", 1, 1, 1, 1, 0.95)
 	f.text = f:CreateFontString(nil, "OVERLAY")
 	f.text:SetFontObject(GameFontHighlight)
@@ -251,13 +284,19 @@ function ns.draw(v)
 	f.fill:SetColorTexture(col[1], col[2], col[3], 1)
 	f.fill:SetWidth(math.max(0.001, w * v.fill))
 	f.zone:SetWidth(math.max(0.001, w * (1 - v.marker)))
+	local hasLead = v.leadMark < v.marker - 0.005
 	f.marker:ClearAllPoints()
-	f.marker:SetPoint("CENTER", f, "LEFT", w * v.marker, 0)
+	f.marker:SetPoint("CENTER", f, "LEFT", w * v.leadMark, 0)
 	f.marker:SetSize(2, c.height + 6)
-	f.leadMark:ClearAllPoints()
-	f.leadMark:SetPoint("CENTER", f, "LEFT", w * v.leadMark, 0)
-	f.leadMark:SetSize(1, c.height + 6)
-	f.leadMark:SetShown(v.leadMark < v.marker - 0.005)
+	f.readyLine:ClearAllPoints()
+	f.readyLine:SetPoint("CENTER", f, "LEFT", w * v.marker, 0)
+	f.readyLine:SetSize(1, c.height + 4)
+	f.readyLine:SetShown(hasLead)
+	f.stopZone:ClearAllPoints()
+	f.stopZone:SetPoint("TOPLEFT", f, "TOPLEFT", w * v.leadMark, 0)
+	f.stopZone:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", w * v.leadMark, 0)
+	f.stopZone:SetWidth(math.max(0.001, w * (v.marker - v.leadMark)))
+	f.stopZone:SetShown(hasLead)
 	f.text:SetShown(c.text)
 	f.text:SetText(ns.label(v))
 	f.text:SetTextColor(col[1], col[2], col[3])
@@ -267,8 +306,9 @@ end
 -- bar hides itself and a hidden frame gets no OnUpdate.
 function ns.tick()
 	local s, t = ns.state, GetTime()
+	s.lead = ns.lead()
 	L.setHeld(s, t, ns.held())
-	local v = L.view(s, t, lead())
+	local v = L.view(s, t)
 	ns.lastView = v
 	if v.active then
 		ns.draw(v)
@@ -310,12 +350,24 @@ function ns.statsLines()
 			num(sum.delayed.fail),
 			num(sum.delayed.pred)
 		),
-		("  first shots: %d, start to shot %s s. Shots that left while moving: %d"):format(
+		("  first shots: %d, start to shot %s s, bar off by %s s. Shots that left while moving: %d"):format(
 			sum.first.n,
 			num(sum.first.stand),
+			num(sum.first.pred),
 			sum.moving.n
 		),
+		("  stop lead: %s s (latency + margin %s). Refused: %d, earliest %s s before the cooldown end. On time: %d, latest %s s"):format(
+			num(ns.lead()),
+			num(ns.db.config.margin),
+			sum.stopLead.refused,
+			num(sum.stopLead.refusedMax),
+			sum.stopLead.onTime,
+			num(sum.stopLead.onTimeMin)
+		),
 	}
+	if ns.upgradeNote then
+		out[#out + 1] = "  " .. ns.upgradeNote
+	end
 	if ns.status then
 		out[#out + 1] = "  " .. ns.status
 	end
@@ -339,6 +391,23 @@ SlashCmdList.SHOTCLOCK = function(msg)
 		end
 		ns.state.windup = c.windup or L.WINDUP
 		print(("ShotClock: wind-up is %.2f s"):format(ns.state.windup))
+	elseif cmd == "margin" then
+		local m = tonumber(a)
+		if m and m >= 0 and m <= MAX_MARGIN then
+			c.margin = m
+		elseif a == "reset" then
+			c.margin = L.MARGIN
+		else
+			print(("ShotClock: /shotclock margin <0 to %.1f> or /shotclock margin reset"):format(MAX_MARGIN))
+			return
+		end
+		print(
+			("ShotClock: stop %.2f s before the cooldown ends (latency %s + margin %.2f)"):format(
+				ns.lead(),
+				num(ns.latency),
+				c.margin
+			)
+		)
 	elseif cmd == "pos" and tonumber(a) and tonumber(b) then
 		c.x, c.y = tonumber(a), tonumber(b)
 		ns.place()
@@ -348,7 +417,7 @@ SlashCmdList.SHOTCLOCK = function(msg)
 		ns.place()
 	elseif cmd == "lead" or cmd == "text" then
 		c[cmd] = not c[cmd]
-		local what = cmd == "lead" and "latency lead" or "words under the bar"
+		local what = cmd == "lead" and "stop lead (latency + margin)" or "words under the bar"
 		print(("ShotClock: %s %s"):format(what, c[cmd] and "on" or "off"))
 	elseif cmd == "reset" then
 		ns.db.samples = {}
@@ -358,7 +427,7 @@ SlashCmdList.SHOTCLOCK = function(msg)
 			print(line)
 		end
 		if cmd ~= "" and cmd ~= "stats" then
-			print("  /shotclock windup <s> | pos <x> <y> | size <w> <h> | lead | text | reset")
+			print("  /shotclock margin <s> | windup <s> | pos <x> <y> | size <w> <h> | lead | text | reset")
 		end
 	end
 end
@@ -389,6 +458,9 @@ frame:SetScript("OnEvent", function(_, event, ...)
 				guard("tick", ns.tick)
 			end)
 			guard("enter", on.PLAYER_ENTERING_WORLD)
+			if ns.upgradeNote then
+				print("ShotClock: " .. ns.upgradeNote)
+			end
 		else
 			ns.status = "not a hunter: the bar and the recording are off on this character"
 		end
