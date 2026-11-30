@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: ShotClock
-## Notes: A hunter Auto Shot bar for kiting. The right end is always the moment the shot leaves: a marker shows the last moment to stop, and moving past it slides the end later by as much as the shot is delayed. Records what it measures (/shotclock).
+## Notes: A hunter Auto Shot bar for kiting. The right end is always the moment the shot leaves: a marker shows the last moment to stop, and while you move past it the end beats red as the shot gets later. Records what it measures (/shotclock).
 ## Author: ParogDev
 ## Version: @project-version@
 ## SavedVariables: ShotClockDB
